@@ -282,7 +282,9 @@ async function runGemini(cfg: AiConfig, input: AiInput, hooks: AiHooks, signal: 
   }
   const json = (await res.json()) as AnyObj;
   const cand = json.candidates?.[0] ?? {};
-  const text = (cand.content?.parts ?? []).map((p: AnyObj) => p.text ?? "").join("");
+  const parts = (cand.content?.parts ?? []) as AnyObj[];
+  const answerParts = parts.filter((p) => !p.thought && typeof p.text === "string");
+  const text = (answerParts.length ? answerParts : parts).map((p) => p.text ?? "").join("");
   const meta = cand.groundingMetadata ?? {};
   for (const q of meta.webSearchQueries ?? []) hooks.onSearch(String(q));
   const sources = new Sources();

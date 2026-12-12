@@ -401,24 +401,62 @@ async function verifyOne(r: Restaurant, city: string, origin?: GeoPoint, radius 
   };
 }
 
+async function verifyOneArcgis(r: Restaurant, city: string, origin?: GeoPoint): Promise<VerifiedPoi | undefined> {
+  const cleanName = r.name.replace(/【.*?】/g, "").trim();
+  const query = [city, r.address || cleanName].filter(Boolean).join(" ");
+  const qs = new URLSearchParams({
+    SingleLine: query,
+    f: "pjson",
+    maxLocations: "1",
+    langCode: "ZH",
+    outFields: "Match_addr,Place_addr",
+  });
+  if (origin) {
+    qs.set("location", `${origin.lng.toFixed(6)},${origin.lat.toFixed(6)}`);
+  }
+  const json = await getJson(`${ARCGIS}/findAddressCandidates?${qs}`, undefined, 4500);
+  const hit = json.candidates?.[0];
+  if (!hit?.location || (typeof hit.score === "number" && hit.score < 70)) return undefined;
+  const wgs = { lat: Number(hit.location.y), lng: Number(hit.location.x) };
+  if (!Number.isFinite(wgs.lat) || !Number.isFinite(wgs.lng)) return undefined;
+  const point = wgs84ToGcj02(wgs.lat, wgs.lng);
+  const straight = origin ? Math.round(haversine(origin, point)) : undefined;
+  // 距离原点过远（> 35km）视为误匹配，丢弃
+  if (straight != null && straight > 35_000) return undefined;
+  const walkingDistance = straight != null ? Math.round(straight * 1.28) : undefined;
+  const walkingDuration = walkingDistance != null ? Math.max(1, Math.round(walkingDistance / 75)) : undefined;
+  return {
+    id: `geo-${cleanName.slice(0, 12)}`,
+    name: cleanName,
+    address: r.address || s(hit.address),
+    point,
+    distance: straight,
+    walkingDistance,
+    walkingDuration,
+    walkingSource: "estimated",
+  };
+}
+
 export async function verifyRestaurants(
   list: Restaurant[],
   city: string,
   origin?: GeoPoint,
   radius?: number,
 ): Promise<Restaurant[]> {
-  if (!amapKey()) return list;
+  const useAmap = !!amapKey();
   const out = list.map((r) => ({ ...r }));
   let cursor = 0;
   const worker = async () => {
     while (cursor < out.length) {
       const i = cursor++;
       try {
-        out[i].poi = await verifyOne(out[i], city, origin, radius);
+        out[i].poi = useAmap
+          ? await verifyOne(out[i], city, origin, radius)
+          : await verifyOneArcgis(out[i], city, origin);
       } catch {}
     }
   };
-  await Promise.all([worker(), worker()]);
+  await Promise.all([worker(), worker(), worker()]);
   return out;
 }
 

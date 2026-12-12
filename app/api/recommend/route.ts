@@ -143,12 +143,15 @@ export async function POST(req: Request) {
         let restaurants = normalizeRestaurants(extractJsonArray(ai.text));
         if (restaurants.length === 0) throw new Error("AI 没有找到符合条件的店，试试放宽预算或距离？");
 
-        const canVerify = !!amapKey() && cfg.kind !== "mock";
-        if (canVerify) {
-          send({ type: "status", text: "正在用高德核验门店并计算精确步行距离…" });
+        const hasAmap = !!amapKey();
+        if (cfg.kind !== "mock") {
+          send({
+            type: "status",
+            text: hasAmap ? "正在用高德核验门店并计算精确步行距离…" : "正在匹配门店地图坐标与估算步行距离…",
+          });
           const range = findOption(RANGES, input.range);
           restaurants = await verifyRestaurants(restaurants, input.place.city, input.place.point, range?.meters);
-        } else if (cfg.kind === "mock") {
+        } else {
           send({ type: "status", text: "演示模式：生成地图点位与步行路线…" });
           restaurants = attachMockPois(restaurants, input.place.point);
         }
@@ -160,7 +163,7 @@ export async function POST(req: Request) {
             provider: cfg.provider,
             model: cfg.model,
             mock: cfg.kind === "mock",
-            verified: canVerify,
+            verified: hasAmap && cfg.kind !== "mock",
             generatedAt: new Date().toISOString(),
           },
         };
