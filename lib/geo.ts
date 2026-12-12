@@ -3,16 +3,19 @@ import type { GeoPoint, PlaceInfo, Restaurant, VerifiedPoi } from "./types";
 
 /**
  * 地理服务（仅服务端使用）
- * - 配置了 AMAP_WEB_KEY：使用高德 Web 服务 API（逆地理编码 / 地点搜索 / POI 核验 / 真实步行路径规划），国内最准。
- * - 未配置：回退到 OpenStreetMap Nominatim（仅逆/正地理编码）。
+ * - 配置了 AMAP_WEB_KEY：优先使用高德 Web 服务 API（逆地理编码 / 地点搜索 / POI 核验 / 真实步行路径规划），国内最准。
+ * - 未配置（或高德异常）：自动走多源免 Key 容错链（ArcGIS World Geocoder → BigDataCloud / Photon → OSM Nominatim），
+ *   避免单一免费接口对云端 IP 限流导致定位和手动搜地名失效。
  */
 
 const AMAP = "https://restapi.amap.com/v3";
-const UA = "FoodRadar/1.0 (PWA; contact: admin@example.com)";
+const ARCGIS = "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer";
+const UA = "FoodRadar/1.0 (+https://github.com/jjlimm123/food-radar)";
 
 export const amapKey = () => (process.env.AMAP_WEB_KEY || "").trim();
 
 type AnyObj = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+type PlaceResult = Omit<PlaceInfo, "source" | "accuracy">;
 
 /** 高德接口中缺失字段常以 [] 表示，这里统一转为字符串 */
 const s = (v: unknown): string => (typeof v === "string" ? v : Array.isArray(v) && typeof v[0] === "string" ? v[0] : "");
@@ -36,33 +39,87 @@ async function amap(path: string, params: Record<string, string>): Promise<AnyOb
   return json;
 }
 
-/* ------------------------------ 逆地理编码 ------------------------------ */
+function parseOsmAddress(a: AnyObj, displayName: string, gcj: GeoPoint): PlaceResult {
+  return {
+    city: s(a.city) || s(a.town) || s(a.municipality) || s(a.state) || s(a.county),
+    district: s(a.city_district) || s(a.district) || s(a.county) || s(a.suburb),
+    area: s(a.neighbourhood) || s(a.quarter) || s(a.suburb) || s(a.village),
+    street: [s(a.road), s(a.house_number)].filter(Boolean).join(" "),
+    formatted: displayName,
+    point: gcj,
+  };
+}
 
-export async function reverseGeocode(gcj: GeoPoint, wgs: GeoPoint): Promise<Omit<PlaceInfo, "source" | "accuracy">> {
-  if (amapKey()) {
-    const json = await amap("/geocode/regeo", {
-      location: `${gcj.lng.toFixed(6)},${gcj.lat.toFixed(6)}`,
-      extensions: "all",
-      radius: "200",
-      roadlevel: "0",
-    });
-    const r = json.regeocode ?? {};
-    const c = r.addressComponent ?? {};
-    const city = s(c.city) || s(c.province);
-    const area =
-      s(c.businessAreas?.[0]?.name) || s(r.aois?.[0]?.name) || s(c.township) || s(c.neighborhood?.name);
-    const street = `${s(c.streetNumber?.street)}${s(c.streetNumber?.number)}`;
-    return {
-      city,
-      district: s(c.district),
-      area,
-      street,
-      formatted: s(r.formatted_address),
-      point: gcj,
-    };
-  }
+/* ------------------------------ 逆地理编码（多源容错） ------------------------------ */
 
-  // Fallback：OpenStreetMap Nominatim（WGS-84）
+async function reverseAmap(gcj: GeoPoint): Promise<PlaceResult> {
+  const json = await amap("/geocode/regeo", {
+    location: `${gcj.lng.toFixed(6)},${gcj.lat.toFixed(6)}`,
+    extensions: "all",
+    radius: "200",
+    roadlevel: "0",
+  });
+  const r = json.regeocode ?? {};
+  const c = r.addressComponent ?? {};
+  const city = s(c.city) || s(c.province);
+  const area =
+    s(c.businessAreas?.[0]?.name) || s(r.aois?.[0]?.name) || s(c.township) || s(c.neighborhood?.name);
+  const street = `${s(c.streetNumber?.street)}${s(c.streetNumber?.number)}`;
+  return {
+    city,
+    district: s(c.district),
+    area,
+    street,
+    formatted: s(r.formatted_address),
+    point: gcj,
+  };
+}
+
+async function reverseArcgis(gcj: GeoPoint, wgs: GeoPoint): Promise<PlaceResult> {
+  const qs = new URLSearchParams({
+    location: `${wgs.lng.toFixed(6)},${wgs.lat.toFixed(6)}`,
+    f: "pjson",
+    langCode: "ZH",
+  });
+  const json = await getJson(`${ARCGIS}/reverseGeocode?${qs}`);
+  if (json.error || !json.address) throw new Error(json.error?.message || "ArcGIS empty");
+  const a = json.address;
+  const city = s(a.City) || s(a.Subregion) || s(a.Region);
+  const district = s(a.District) || (s(a.Subregion) !== city ? s(a.Subregion) : "");
+  const area = s(a.Neighborhood) || s(a.PlaceName);
+  const street = s(a.Address) || s(a.ShortLabel);
+  if (!city && !street && !s(a.LongLabel)) throw new Error("ArcGIS no fields");
+  return {
+    city,
+    district,
+    area,
+    street,
+    formatted: s(a.LongLabel) || s(a.Match_addr) || [city, district, street].filter(Boolean).join(" "),
+    point: gcj,
+  };
+}
+
+async function reverseBigDataCloud(gcj: GeoPoint, wgs: GeoPoint): Promise<PlaceResult> {
+  const qs = new URLSearchParams({
+    latitude: String(wgs.lat),
+    longitude: String(wgs.lng),
+    localityLanguage: "zh",
+  });
+  const json = await getJson(`https://api.bigdatacloud.net/data/reverse-geocode-client?${qs}`);
+  const city = s(json.city) || s(json.principalSubdivision);
+  const locality = s(json.locality);
+  if (!city && !locality) throw new Error("BigDataCloud empty");
+  return {
+    city: city || locality,
+    district: locality && locality !== city ? locality : "",
+    area: "",
+    street: "",
+    formatted: [s(json.principalSubdivision), city, locality].filter((x, i, arr) => x && arr.indexOf(x) === i).join(" "),
+    point: gcj,
+  };
+}
+
+async function reverseNominatim(gcj: GeoPoint, wgs: GeoPoint): Promise<PlaceResult> {
   const qs = new URLSearchParams({
     format: "jsonv2",
     lat: String(wgs.lat),
@@ -74,56 +131,151 @@ export async function reverseGeocode(gcj: GeoPoint, wgs: GeoPoint): Promise<Omit
   const json = await getJson(`https://nominatim.openstreetmap.org/reverse?${qs}`, {
     headers: { "User-Agent": UA },
   });
-  const a = json.address ?? {};
+  return parseOsmAddress(json.address ?? {}, s(json.display_name), gcj);
+}
+
+export async function reverseGeocode(gcj: GeoPoint, wgs: GeoPoint): Promise<PlaceResult> {
+  const attempts: Array<() => Promise<PlaceResult>> = [];
+  if (amapKey()) attempts.push(() => reverseAmap(gcj));
+  attempts.push(
+    () => reverseArcgis(gcj, wgs),
+    () => reverseBigDataCloud(gcj, wgs),
+    () => reverseNominatim(gcj, wgs),
+  );
+  let lastErr: unknown;
+  for (const fn of attempts) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("逆地理编码全部失败");
+}
+
+/* ------------------------------ 正地理编码（手动输入，多源容错） ------------------------------ */
+
+async function forwardAmap(q: string, cityHint?: string): Promise<PlaceResult | null> {
+  let point: GeoPoint | undefined;
+  try {
+    const json = await amap("/place/text", {
+      keywords: q,
+      city: cityHint || "",
+      offset: "1",
+      page: "1",
+      extensions: "base",
+    });
+    point = parseLoc(json.pois?.[0]?.location);
+  } catch {}
+  if (!point) {
+    try {
+      const json = await amap("/geocode/geo", { address: q, city: cityHint || "" });
+      point = parseLoc(json.geocodes?.[0]?.location);
+    } catch {}
+  }
+  if (!point) return null;
+  return reverseAmap(point);
+}
+
+async function forwardArcgis(q: string): Promise<PlaceResult | null> {
+  const qs = new URLSearchParams({
+    SingleLine: q,
+    f: "pjson",
+    maxLocations: "3",
+    langCode: "ZH",
+    outFields: "City,Subregion,District,Neighborhood,StName,Match_addr,Place_addr,Region,PlaceName",
+  });
+  const json = await getJson(`${ARCGIS}/findAddressCandidates?${qs}`);
+  if (json.error) throw new Error(json.error.message || "ArcGIS error");
+  const hit = json.candidates?.[0];
+  if (!hit?.location) return null;
+  const wgs = { lat: Number(hit.location.y), lng: Number(hit.location.x) };
+  if (!Number.isFinite(wgs.lat) || !Number.isFinite(wgs.lng)) return null;
+  const gcj = wgs84ToGcj02(wgs.lat, wgs.lng);
+  const a = hit.attributes ?? {};
+  const city = s(a.City) || s(a.Subregion) || s(a.Region) || q;
+  const district = s(a.District) || (s(a.Subregion) && s(a.Subregion) !== city ? s(a.Subregion) : "");
+  const area = s(a.Neighborhood) || (s(a.PlaceName) && s(a.PlaceName) !== city ? s(a.PlaceName) : "");
+  const street = s(a.StName) || s(a.Place_addr);
   return {
-    city: a.city || a.town || a.municipality || a.state || a.county || "",
-    district: a.city_district || a.district || a.county || a.suburb || "",
-    area: a.neighbourhood || a.quarter || a.suburb || a.village || "",
-    street: [a.road, a.house_number].filter(Boolean).join(" "),
-    formatted: json.display_name || "",
+    city,
+    district,
+    area: area || (district === "" && q !== city ? q : ""),
+    street,
+    formatted: s(a.Match_addr) || s(hit.address) || q,
     point: gcj,
   };
 }
 
-/* ------------------------------ 正地理编码（手动输入） ------------------------------ */
+async function forwardPhoton(q: string): Promise<PlaceResult | null> {
+  const qs = new URLSearchParams({ q, limit: "3" });
+  const json = await getJson(`https://photon.komoot.io/api/?${qs}`, {
+    headers: { "User-Agent": UA },
+  });
+  const hit = json.features?.[0];
+  const coords = hit?.geometry?.coordinates;
+  if (!Array.isArray(coords) || coords.length < 2) return null;
+  const wgs = { lat: Number(coords[1]), lng: Number(coords[0]) };
+  if (!Number.isFinite(wgs.lat) || !Number.isFinite(wgs.lng)) return null;
+  const gcj = wgs84ToGcj02(wgs.lat, wgs.lng);
+  const p = hit.properties ?? {};
+  const city = s(p.city) || s(p.county) || s(p.state) || s(p.name) || q;
+  const district = s(p.district) || (s(p.county) && s(p.county) !== city ? s(p.county) : "");
+  const area = s(p.locality) || (s(p.name) && s(p.name) !== city ? s(p.name) : "");
+  const street = [s(p.street), s(p.housenumber)].filter(Boolean).join(" ");
+  return {
+    city,
+    district,
+    area,
+    street,
+    formatted: [s(p.state), city, district, area, street].filter((x, i, arr) => x && arr.indexOf(x) === i).join(" "),
+    point: gcj,
+  };
+}
 
-export async function forwardGeocode(q: string, cityHint?: string): Promise<Omit<PlaceInfo, "source" | "accuracy"> | null> {
-  if (amapKey()) {
-    let point: GeoPoint | undefined;
-    try {
-      const json = await amap("/place/text", {
-        keywords: q,
-        city: cityHint || "",
-        offset: "1",
-        page: "1",
-        extensions: "base",
-      });
-      point = parseLoc(json.pois?.[0]?.location);
-    } catch {}
-    if (!point) {
-      try {
-        const json = await amap("/geocode/geo", { address: q, city: cityHint || "" });
-        point = parseLoc(json.geocodes?.[0]?.location);
-      } catch {}
-    }
-    if (!point) return null;
-    return reverseGeocode(point, point);
-  }
-
-  const qs = new URLSearchParams({ format: "jsonv2", q, limit: "1", "accept-language": "zh-CN" });
+async function forwardNominatim(q: string): Promise<PlaceResult | null> {
+  const qs = new URLSearchParams({
+    format: "jsonv2",
+    q,
+    limit: "1",
+    addressdetails: "1",
+    "accept-language": "zh-CN",
+  });
   const list = (await getJson(`https://nominatim.openstreetmap.org/search?${qs}`, {
     headers: { "User-Agent": UA },
   })) as unknown as AnyObj[];
   const hit = list?.[0];
   if (!hit) return null;
   const wgs = { lat: Number(hit.lat), lng: Number(hit.lon) };
+  if (!Number.isFinite(wgs.lat) || !Number.isFinite(wgs.lng)) return null;
   const gcj = wgs84ToGcj02(wgs.lat, wgs.lng);
-  return reverseGeocode(gcj, wgs);
+  return parseOsmAddress(hit.address ?? {}, s(hit.display_name) || q, gcj);
+}
+
+export async function forwardGeocode(q: string, cityHint?: string): Promise<PlaceResult | null> {
+  const attempts: Array<() => Promise<PlaceResult | null>> = [];
+  if (amapKey()) attempts.push(() => forwardAmap(q, cityHint));
+  // 中文短词如「铁西」在带城市提示时命中更准，无提示时直接搜原词
+  const fullQuery = cityHint && !q.includes(cityHint.replace(/市$/, "")) ? `${cityHint} ${q}` : q;
+  attempts.push(
+    () => forwardArcgis(q),
+    ...(fullQuery !== q ? [() => forwardArcgis(fullQuery)] : []),
+    () => forwardPhoton(q),
+    () => forwardNominatim(q),
+  );
+  for (const fn of attempts) {
+    try {
+      const hit = await fn();
+      if (hit) return hit;
+    } catch {
+      /* 自动尝试下一个地理编码源 */
+    }
+  }
+  return null;
 }
 
 /* ------------------------------ 步行路径规划（精确步行距离） ------------------------------ */
 
-/** 解析高德 polyline 字符串（"lng,lat;lng,lat;..."）并抽稀到合适点数 */
 function parsePolyline(steps: AnyObj[]): GeoPoint[] {
   const pts: GeoPoint[] = [];
   for (const step of steps) {
@@ -147,7 +299,6 @@ async function fetchWalkingRoute(
   origin: GeoPoint,
   dest: GeoPoint,
 ): Promise<{ distance: number; durationMin: number; path: GeoPoint[] } | null> {
-  // 高德步行路径接口仅支持 100km 内，超出跳过
   if (haversine(origin, dest) > 30_000) return null;
   try {
     const json = await amap("/direction/walking", {
@@ -229,7 +380,6 @@ async function verifyOne(r: Restaurant, city: string, origin?: GeoPoint, radius 
       walkingPath = route.path;
       walkingSource = "amap";
     } else if (straight != null) {
-      // 城市道路折算系数 1.28，步速按 75 米/分钟
       walkingDistance = Math.round(straight * 1.28);
       walkingDuration = Math.max(1, Math.round(walkingDistance / 75));
       walkingSource = "estimated";
@@ -251,9 +401,6 @@ async function verifyOne(r: Restaurant, city: string, origin?: GeoPoint, radius 
   };
 }
 
-/**
- * 用高德 POI 搜索 + 步行路径规划逐一核验 AI 推荐的店，补充精确坐标、真实步行距离/耗时、路线与高德评分。
- */
 export async function verifyRestaurants(
   list: Restaurant[],
   city: string,
@@ -268,18 +415,13 @@ export async function verifyRestaurants(
       const i = cursor++;
       try {
         out[i].poi = await verifyOne(out[i], city, origin, radius);
-      } catch {
-        /* 单家核验失败不影响整体 */
-      }
+      } catch {}
     }
   };
   await Promise.all([worker(), worker()]);
   return out;
 }
 
-/**
- * 当无 AMAP_WEB_KEY（或演示模式）时，为地图展示生成围绕中心点的合理演示坐标与估算步行路线。
- */
 export function attachMockPois(list: Restaurant[], center?: GeoPoint): Restaurant[] {
   const base = center ?? { lat: 31.224361, lng: 121.446195 };
   const offsets: [number, number, string][] = [
@@ -298,7 +440,6 @@ export function attachMockPois(list: Restaurant[], center?: GeoPoint): Restauran
     const straight = Math.round(haversine(base, point));
     const walkingDistance = Math.round(straight * 1.25);
     const walkingDuration = Math.max(2, Math.round(walkingDistance / 75));
-    // 生成一条带街区拐角的 L 型模拟步行折线
     const mid: GeoPoint = i % 2 === 0 ? { lat: base.lat, lng: point.lng } : { lat: point.lat, lng: base.lng };
     return {
       ...r,
