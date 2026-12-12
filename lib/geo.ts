@@ -1,0 +1,319 @@
+import { haversine, wgs84ToGcj02 } from "./coords";
+import type { GeoPoint, PlaceInfo, Restaurant, VerifiedPoi } from "./types";
+
+/**
+ * 地理服务（仅服务端使用）
+ * - 配置了 AMAP_WEB_KEY：使用高德 Web 服务 API（逆地理编码 / 地点搜索 / POI 核验 / 真实步行路径规划），国内最准。
+ * - 未配置：回退到 OpenStreetMap Nominatim（仅逆/正地理编码）。
+ */
+
+const AMAP = "https://restapi.amap.com/v3";
+const UA = "FoodRadar/1.0 (PWA; contact: admin@example.com)";
+
+export const amapKey = () => (process.env.AMAP_WEB_KEY || "").trim();
+
+type AnyObj = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+/** 高德接口中缺失字段常以 [] 表示，这里统一转为字符串 */
+const s = (v: unknown): string => (typeof v === "string" ? v : Array.isArray(v) && typeof v[0] === "string" ? v[0] : "");
+
+const parseLoc = (loc: unknown): GeoPoint | undefined => {
+  if (typeof loc !== "string") return undefined;
+  const [lng, lat] = loc.split(",").map(Number);
+  return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : undefined;
+};
+
+async function getJson(url: string, init?: RequestInit, timeoutMs = 8000): Promise<AnyObj> {
+  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function amap(path: string, params: Record<string, string>): Promise<AnyObj> {
+  const qs = new URLSearchParams({ key: amapKey(), output: "JSON", ...params });
+  const json = await getJson(`${AMAP}${path}?${qs}`);
+  if (json.status !== "1") throw new Error(`高德接口错误：${json.info || "unknown"}`);
+  return json;
+}
+
+/* ------------------------------ 逆地理编码 ------------------------------ */
+
+export async function reverseGeocode(gcj: GeoPoint, wgs: GeoPoint): Promise<Omit<PlaceInfo, "source" | "accuracy">> {
+  if (amapKey()) {
+    const json = await amap("/geocode/regeo", {
+      location: `${gcj.lng.toFixed(6)},${gcj.lat.toFixed(6)}`,
+      extensions: "all",
+      radius: "200",
+      roadlevel: "0",
+    });
+    const r = json.regeocode ?? {};
+    const c = r.addressComponent ?? {};
+    const city = s(c.city) || s(c.province);
+    const area =
+      s(c.businessAreas?.[0]?.name) || s(r.aois?.[0]?.name) || s(c.township) || s(c.neighborhood?.name);
+    const street = `${s(c.streetNumber?.street)}${s(c.streetNumber?.number)}`;
+    return {
+      city,
+      district: s(c.district),
+      area,
+      street,
+      formatted: s(r.formatted_address),
+      point: gcj,
+    };
+  }
+
+  // Fallback：OpenStreetMap Nominatim（WGS-84）
+  const qs = new URLSearchParams({
+    format: "jsonv2",
+    lat: String(wgs.lat),
+    lon: String(wgs.lng),
+    zoom: "18",
+    addressdetails: "1",
+    "accept-language": "zh-CN",
+  });
+  const json = await getJson(`https://nominatim.openstreetmap.org/reverse?${qs}`, {
+    headers: { "User-Agent": UA },
+  });
+  const a = json.address ?? {};
+  return {
+    city: a.city || a.town || a.municipality || a.state || a.county || "",
+    district: a.city_district || a.district || a.county || a.suburb || "",
+    area: a.neighbourhood || a.quarter || a.suburb || a.village || "",
+    street: [a.road, a.house_number].filter(Boolean).join(" "),
+    formatted: json.display_name || "",
+    point: gcj,
+  };
+}
+
+/* ------------------------------ 正地理编码（手动输入） ------------------------------ */
+
+export async function forwardGeocode(q: string, cityHint?: string): Promise<Omit<PlaceInfo, "source" | "accuracy"> | null> {
+  if (amapKey()) {
+    let point: GeoPoint | undefined;
+    try {
+      const json = await amap("/place/text", {
+        keywords: q,
+        city: cityHint || "",
+        offset: "1",
+        page: "1",
+        extensions: "base",
+      });
+      point = parseLoc(json.pois?.[0]?.location);
+    } catch {}
+    if (!point) {
+      try {
+        const json = await amap("/geocode/geo", { address: q, city: cityHint || "" });
+        point = parseLoc(json.geocodes?.[0]?.location);
+      } catch {}
+    }
+    if (!point) return null;
+    return reverseGeocode(point, point);
+  }
+
+  const qs = new URLSearchParams({ format: "jsonv2", q, limit: "1", "accept-language": "zh-CN" });
+  const list = (await getJson(`https://nominatim.openstreetmap.org/search?${qs}`, {
+    headers: { "User-Agent": UA },
+  })) as unknown as AnyObj[];
+  const hit = list?.[0];
+  if (!hit) return null;
+  const wgs = { lat: Number(hit.lat), lng: Number(hit.lon) };
+  const gcj = wgs84ToGcj02(wgs.lat, wgs.lng);
+  return reverseGeocode(gcj, wgs);
+}
+
+/* ------------------------------ 步行路径规划（精确步行距离） ------------------------------ */
+
+/** 解析高德 polyline 字符串（"lng,lat;lng,lat;..."）并抽稀到合适点数 */
+function parsePolyline(steps: AnyObj[]): GeoPoint[] {
+  const pts: GeoPoint[] = [];
+  for (const step of steps) {
+    const raw = typeof step?.polyline === "string" ? step.polyline : "";
+    if (!raw) continue;
+    for (const pair of raw.split(";")) {
+      const p = parseLoc(pair);
+      if (p) pts.push(p);
+    }
+  }
+  if (pts.length <= 48) return pts;
+  const step = Math.ceil(pts.length / 48);
+  const sampled: GeoPoint[] = [];
+  for (let i = 0; i < pts.length; i += step) sampled.push(pts[i]);
+  const last = pts[pts.length - 1];
+  if (sampled[sampled.length - 1] !== last) sampled.push(last);
+  return sampled;
+}
+
+async function fetchWalkingRoute(
+  origin: GeoPoint,
+  dest: GeoPoint,
+): Promise<{ distance: number; durationMin: number; path: GeoPoint[] } | null> {
+  // 高德步行路径接口仅支持 100km 内，超出跳过
+  if (haversine(origin, dest) > 30_000) return null;
+  try {
+    const json = await amap("/direction/walking", {
+      origin: `${origin.lng.toFixed(6)},${origin.lat.toFixed(6)}`,
+      destination: `${dest.lng.toFixed(6)},${dest.lat.toFixed(6)}`,
+    });
+    const pathObj = json.route?.paths?.[0];
+    if (!pathObj) return null;
+    const distance = Math.round(Number(pathObj.distance));
+    const durationSec = Number(pathObj.duration);
+    if (!Number.isFinite(distance) || distance <= 0) return null;
+    return {
+      distance,
+      durationMin: Math.max(1, Math.round((Number.isFinite(durationSec) ? durationSec : distance / 1.25) / 60)),
+      path: parsePolyline(pathObj.steps ?? []),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/* ------------------------------ POI 核验 + 步行距离 ------------------------------ */
+
+function coreName(name: string): string {
+  return name
+    .replace(/【.*?】/g, "")
+    .replace(/[（(][^）)]*[）)]/g, "")
+    .replace(/[\s·・\-_|]/g, "")
+    .replace(/(总店|旗舰店|本店|老店)$/g, "")
+    .toLowerCase();
+}
+
+function similarity(a: string, b: string): number {
+  const x = coreName(a);
+  const y = coreName(b);
+  if (!x || !y) return 0;
+  if (x.includes(y) || y.includes(x)) return 1;
+  const setY = new Set(y);
+  let hit = 0;
+  for (const ch of x) if (setY.has(ch)) hit++;
+  return hit / Math.max(x.length, y.length);
+}
+
+async function verifyOne(r: Restaurant, city: string, origin?: GeoPoint, radius = 5000): Promise<VerifiedPoi | undefined> {
+  const keywords = r.name.replace(/【.*?】/g, "").slice(0, 40);
+  const common = { keywords, types: "050000", offset: "5", page: "1", extensions: "all" };
+  const json = origin
+    ? await amap("/place/around", {
+        ...common,
+        location: `${origin.lng.toFixed(6)},${origin.lat.toFixed(6)}`,
+        radius: String(Math.min(50000, Math.max(3000, radius * 2))),
+        sortrule: "weight",
+      })
+    : await amap("/place/text", { ...common, city, citylimit: "true" });
+
+  let best: { poi: AnyObj; score: number } | undefined;
+  for (const poi of json.pois ?? []) {
+    const score = similarity(r.name, s(poi.name));
+    if (score >= 0.6 && (!best || score > best.score)) best = { poi, score };
+  }
+  if (!best) return undefined;
+  const p = best.poi;
+  const point = parseLoc(p.location);
+  if (!point) return undefined;
+  const rating = s(p.biz_ext?.rating);
+  const cost = s(p.biz_ext?.cost);
+
+  const straight = origin ? Math.round(haversine(origin, point)) : undefined;
+  let walkingDistance: number | undefined;
+  let walkingDuration: number | undefined;
+  let walkingPath: GeoPoint[] | undefined;
+  let walkingSource: "amap" | "estimated" | undefined;
+
+  if (origin) {
+    const route = await fetchWalkingRoute(origin, point);
+    if (route) {
+      walkingDistance = route.distance;
+      walkingDuration = route.durationMin;
+      walkingPath = route.path;
+      walkingSource = "amap";
+    } else if (straight != null) {
+      // 城市道路折算系数 1.28，步速按 75 米/分钟
+      walkingDistance = Math.round(straight * 1.28);
+      walkingDuration = Math.max(1, Math.round(walkingDistance / 75));
+      walkingSource = "estimated";
+    }
+  }
+
+  return {
+    id: s(p.id),
+    name: s(p.name),
+    address: [s(p.adname), s(p.address)].filter(Boolean).join(" "),
+    point,
+    distance: straight,
+    walkingDistance,
+    walkingDuration,
+    walkingPath,
+    walkingSource,
+    rating: rating || undefined,
+    cost: cost || undefined,
+  };
+}
+
+/**
+ * 用高德 POI 搜索 + 步行路径规划逐一核验 AI 推荐的店，补充精确坐标、真实步行距离/耗时、路线与高德评分。
+ */
+export async function verifyRestaurants(
+  list: Restaurant[],
+  city: string,
+  origin?: GeoPoint,
+  radius?: number,
+): Promise<Restaurant[]> {
+  if (!amapKey()) return list;
+  const out = list.map((r) => ({ ...r }));
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < out.length) {
+      const i = cursor++;
+      try {
+        out[i].poi = await verifyOne(out[i], city, origin, radius);
+      } catch {
+        /* 单家核验失败不影响整体 */
+      }
+    }
+  };
+  await Promise.all([worker(), worker()]);
+  return out;
+}
+
+/**
+ * 当无 AMAP_WEB_KEY（或演示模式）时，为地图展示生成围绕中心点的合理演示坐标与估算步行路线。
+ */
+export function attachMockPois(list: Restaurant[], center?: GeoPoint): Restaurant[] {
+  const base = center ?? { lat: 31.224361, lng: 121.446195 };
+  const offsets: [number, number, string][] = [
+    [0.0024, 0.0031, "4.7"],
+    [-0.0032, 0.0022, "4.6"],
+    [0.0041, -0.0028, "4.6"],
+    [-0.0018, -0.0044, "4.8"],
+    [0.0056, 0.0049, "4.5"],
+    [-0.0046, -0.0019, "4.7"],
+    [0.0012, -0.0055, "4.6"],
+    [-0.0054, 0.0042, "4.5"],
+  ];
+  return list.map((r, i) => {
+    const [dLat, dLng, rating] = offsets[i % offsets.length];
+    const point = { lat: Number((base.lat + dLat).toFixed(6)), lng: Number((base.lng + dLng).toFixed(6)) };
+    const straight = Math.round(haversine(base, point));
+    const walkingDistance = Math.round(straight * 1.25);
+    const walkingDuration = Math.max(2, Math.round(walkingDistance / 75));
+    // 生成一条带街区拐角的 L 型模拟步行折线
+    const mid: GeoPoint = i % 2 === 0 ? { lat: base.lat, lng: point.lng } : { lat: point.lat, lng: base.lng };
+    return {
+      ...r,
+      poi: {
+        id: `demo-${i + 1}`,
+        name: r.name.replace(/【.*?】/g, ""),
+        address: r.address,
+        point,
+        distance: straight,
+        walkingDistance,
+        walkingDuration,
+        walkingPath: [base, mid, point],
+        walkingSource: "estimated",
+        rating,
+      },
+    };
+  });
+}
