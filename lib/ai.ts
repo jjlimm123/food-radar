@@ -37,7 +37,7 @@ const PRESETS: Record<string, { kind: ProviderKind; baseUrl: string; model: stri
   gemini: {
     kind: "gemini",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-    model: "gemini-2.5-flash",
+    model: "gemini-3.5-flash-lite",
   },
   mock: { kind: "mock", baseUrl: "", model: "demo" },
 };
@@ -263,25 +263,44 @@ async function runResponses(cfg: AiConfig, input: AiInput, hooks: AiHooks, signa
 /* Google Gemini + google_search grounding                             */
 /* ------------------------------------------------------------------ */
 
-async function runGemini(cfg: AiConfig, input: AiInput, hooks: AiHooks, signal: AbortSignal): Promise<AiOutput> {
-  hooks.onStatus("Gemini 正在使用 Google 搜索检索口碑…");
+async function callGeminiOnce(
+  cfg: AiConfig,
+  input: AiInput,
+  withSearch: boolean,
+  signal: AbortSignal,
+): Promise<{ ok: boolean; status: number; statusText: string; json?: AnyObj; detail?: string }> {
+  const body: AnyObj = {
+    systemInstruction: { parts: [{ text: input.system }] },
+    contents: [{ role: "user", parts: [{ text: input.user }] }],
+  };
+  if (withSearch) body.tools = [{ google_search: {} }];
   const res = await fetch(`${cfg.baseUrl}/models/${encodeURIComponent(cfg.model)}:generateContent`, {
     method: "POST",
     headers: { "x-goog-api-key": cfg.apiKey, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: input.system }] },
-      contents: [{ role: "user", parts: [{ text: input.user }] }],
-      tools: [{ google_search: {} }],
-      generationConfig: { temperature: 0.4 },
-    }),
+    body: JSON.stringify(body),
     signal,
   });
   if (!res.ok) {
-    const detail = (await res.text().catch(() => "")).slice(0, 400);
-    throw new Error(`Gemini 接口返回 ${res.status}：${detail || res.statusText}`);
+    const detail = (await res.text().catch(() => "")).slice(0, 500);
+    return { ok: false, status: res.status, statusText: res.statusText, detail };
   }
-  const json = (await res.json()) as AnyObj;
-  const cand = json.candidates?.[0] ?? {};
+  return { ok: true, status: res.status, statusText: res.statusText, json: (await res.json()) as AnyObj };
+}
+
+async function runGemini(cfg: AiConfig, input: AiInput, hooks: AiHooks, signal: AbortSignal): Promise<AiOutput> {
+  hooks.onStatus("Gemini 正在使用 Google 搜索检索口碑…");
+  let res = await callGeminiOnce(cfg, input, true, signal);
+
+  // 若免费版 Key 未开通 Search Grounding 配额，自动降级为纯模型推理避免报错不可用
+  if (!res.ok && [400, 403, 429].includes(res.status) && /search|ground|billing|quota|limit|tier/i.test(res.detail || "")) {
+    hooks.onStatus("当前 Gemini Key 未开通实时搜索配额，改用模型口碑知识库筛选…");
+    res = await callGeminiOnce(cfg, input, false, signal);
+  }
+
+  if (!res.ok || !res.json) {
+    throw new Error(`Gemini 接口返回 ${res.status}：${res.detail || res.statusText}`);
+  }
+  const cand = res.json.candidates?.[0] ?? {};
   const parts = (cand.content?.parts ?? []) as AnyObj[];
   const answerParts = parts.filter((p) => !p.thought && typeof p.text === "string");
   const text = (answerParts.length ? answerParts : parts).map((p) => p.text ?? "").join("");

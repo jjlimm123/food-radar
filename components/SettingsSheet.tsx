@@ -23,7 +23,7 @@ export type ServerStatus = {
 const PROVIDERS: { id: UserAiSettings["provider"]; label: string; defaultModel: string; placeholder: string }[] = [
   { id: "qwen", label: "通义千问", defaultModel: "qwen3.6-plus", placeholder: "sk-..." },
   { id: "openai", label: "OpenAI", defaultModel: "gpt-5-mini", placeholder: "sk-..." },
-  { id: "gemini", label: "Gemini", defaultModel: "gemini-2.5-flash", placeholder: "AIza..." },
+  { id: "gemini", label: "Gemini", defaultModel: "gemini-3.5-flash-lite", placeholder: "AIza..." },
 ];
 
 type Props = {
