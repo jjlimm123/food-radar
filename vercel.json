@@ -1,9 +1,4 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "regions": ["sin1"],
-  "functions": {
-    "app/api/recommend/route.ts": {
-      "maxDuration": 180
-    }
-  }
+  "regions": ["sin1"]
 }
