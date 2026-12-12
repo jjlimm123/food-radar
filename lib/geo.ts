@@ -401,6 +401,16 @@ async function verifyOne(r: Restaurant, city: string, origin?: GeoPoint, radius 
   };
 }
 
+const PRECISE_ARCGIS_TYPES = new Set([
+  "POI",
+  "PointAddress",
+  "Subaddress",
+  "StreetAddress",
+  "StreetAddressExt",
+  "StreetInt",
+  "StreetName",
+]);
+
 async function verifyOneArcgis(r: Restaurant, city: string, origin?: GeoPoint): Promise<VerifiedPoi | undefined> {
   const cleanName = r.name.replace(/【.*?】/g, "").trim();
   const query = [city, r.address || cleanName].filter(Boolean).join(" ");
@@ -409,19 +419,21 @@ async function verifyOneArcgis(r: Restaurant, city: string, origin?: GeoPoint): 
     f: "pjson",
     maxLocations: "1",
     langCode: "ZH",
-    outFields: "Match_addr,Place_addr",
+    outFields: "Addr_type,Match_addr,Place_addr",
   });
   if (origin) {
     qs.set("location", `${origin.lng.toFixed(6)},${origin.lat.toFixed(6)}`);
   }
   const json = await getJson(`${ARCGIS}/findAddressCandidates?${qs}`, undefined, 4500);
   const hit = json.candidates?.[0];
-  if (!hit?.location || (typeof hit.score === "number" && hit.score < 70)) return undefined;
+  const addrType = s(hit?.attributes?.Addr_type);
+  if (!hit?.location || !PRECISE_ARCGIS_TYPES.has(addrType) || (typeof hit.score === "number" && hit.score < 80)) {
+    return undefined;
+  }
   const wgs = { lat: Number(hit.location.y), lng: Number(hit.location.x) };
   if (!Number.isFinite(wgs.lat) || !Number.isFinite(wgs.lng)) return undefined;
   const point = wgs84ToGcj02(wgs.lat, wgs.lng);
   const straight = origin ? Math.round(haversine(origin, point)) : undefined;
-  // 距离原点过远（> 35km）视为误匹配，丢弃
   if (straight != null && straight > 35_000) return undefined;
   const walkingDistance = straight != null ? Math.round(straight * 1.28) : undefined;
   const walkingDuration = walkingDistance != null ? Math.max(1, Math.round(walkingDistance / 75)) : undefined;
@@ -457,6 +469,21 @@ export async function verifyRestaurants(
     }
   };
   await Promise.all([worker(), worker(), worker()]);
+
+  // 非高德来源时，若多家店落到同一粗略坐标，丢弃重复点位避免地图大头针全部重叠
+  if (!useAmap) {
+    const coordCount = new Map<string, number>();
+    for (const r of out) {
+      if (!r.poi) continue;
+      const k = `${r.poi.point.lat.toFixed(4)},${r.poi.point.lng.toFixed(4)}`;
+      coordCount.set(k, (coordCount.get(k) || 0) + 1);
+    }
+    for (const r of out) {
+      if (!r.poi) continue;
+      const k = `${r.poi.point.lat.toFixed(4)},${r.poi.point.lng.toFixed(4)}`;
+      if ((coordCount.get(k) || 0) >= 2) r.poi = undefined;
+    }
+  }
   return out;
 }
 
