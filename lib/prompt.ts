@@ -1,4 +1,5 @@
-import { BUDGETS, RANGES, TAGS, findOption } from "./options";
+import { BUDGETS, RANGES, findOption } from "./options";
+import { findAnyTagOption } from "./regional";
 import type { RecommendRequest } from "./types";
 
 /**
@@ -61,10 +62,19 @@ function formatClientTime(iso?: string): string {
 export function buildUserPrompt(req: RecommendRequest): string {
   const { place } = req;
   const locationLine = [place.city, place.district, place.area, place.street].filter(Boolean).join(" · ");
-  const tags = req.tags.map((id) => findOption(TAGS, id)).filter(Boolean);
+  const detailMap = new Map((req.tagDetails ?? []).map((d) => [d.id, d]));
+  const tags = req.tags
+    .map((id) => {
+      const known = findAnyTagOption(id);
+      if (known) return known;
+      const dyn = detailMap.get(id);
+      return dyn ? { id: dyn.id, label: dyn.label, hint: dyn.hint || `当地点评高分「${dyn.label}」口碑店` } : null;
+    })
+    .filter((t): t is { id: string; label: string; hint: string } => !!t);
   const budget = findOption(BUDGETS, req.budget) ?? BUDGETS[0];
   const range = findOption(RANGES, req.range) ?? RANGES[0];
   const keyword = req.keyword?.trim();
+  const wantsNight = tags.some((t) => t.id === "night" || /夜宵/.test(t.label));
 
   const lines = [
     `## 用户当前情况`,
@@ -78,12 +88,12 @@ export function buildUserPrompt(req: RecommendRequest): string {
     `- 距离范围：${range.hint}（请优先考虑步行/短途可达的精确门店）`,
     `- 人均预算：${budget.hint}`,
     tags.length
-      ? `- 口味与榜单偏好：\n${tags.map((t) => `  - ${t!.label}：${t!.hint}`).join("\n")}`
+      ? `- 口味与榜单偏好：\n${tags.map((t) => `  - ${t.label}：${t.hint}`).join("\n")}`
       : `- 口味偏好：不限，综合全平台真实点评推荐最值得吃的店`,
     req.tags.includes("must_eat")
       ? `- 特别要求：用户选择了「本地必吃」，请重点检索该城市的必吃榜、米其林必比登、黑珍珠、老字号及本地人公认必去门店。`
       : "",
-    req.tags.includes("night") ? `- 注意：用户想吃夜宵，请确认门店营业到较晚。` : "",
+    wantsNight ? `- 注意：用户想吃夜宵，请确认门店营业到较晚。` : "",
     ``,
     keyword
       ? `请立即围绕关键字「${keyword}」联网检索上述位置周边，深度分析大众点评、高德地图、美团、小红书、抖音心动餐厅及米其林/黑珍珠等中国可靠平台的真实文字点评与差评避雷后，按系统要求只输出 JSON 数组。`

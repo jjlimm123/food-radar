@@ -1,11 +1,13 @@
 import { allowUserKey, getAiConfig, runAi, type AiUserOverride } from "@/lib/ai";
 import { isValidPoint } from "@/lib/coords";
 import { amapKey, attachMockPois, verifyRestaurants } from "@/lib/geo";
-import { BUDGETS, DEFAULT_BUDGET, DEFAULT_RANGE, RANGES, TAGS, findOption } from "@/lib/options";
+import { BUDGETS, DEFAULT_BUDGET, DEFAULT_RANGE, RANGES, findOption } from "@/lib/options";
 import { extractJsonArray, normalizeRestaurants } from "@/lib/parse";
+import { attachPhotos } from "@/lib/photos";
 import { SYSTEM_PROMPT, buildUserPrompt } from "@/lib/prompt";
 import { checkRateLimit, getCached, getClientIp, setCached } from "@/lib/ratelimit";
-import type { RecommendMeta, RecommendRequest, Restaurant, Source, StreamEvent } from "@/lib/types";
+import { findAnyTagOption } from "@/lib/regional";
+import type { RecommendMeta, RecommendRequest, Restaurant, Source, StreamEvent, TagDetail } from "@/lib/types";
 
 /** 联网检索 + 推理较慢，给足时间（部署平台需支持） */
 export const maxDuration = 180;
@@ -25,12 +27,38 @@ function sanitize(body: unknown): RecommendRequest | null {
     point: isValidPoint(p.point) ? { lat: p.point.lat, lng: p.point.lng } : undefined,
   };
   if (!place.city && !place.formatted && !place.area) return null;
+
+  const detailMap = new Map<string, TagDetail>();
+  if (Array.isArray(b.tagDetails)) {
+    for (const raw of b.tagDetails.slice(0, 6)) {
+      if (!raw || typeof raw !== "object") continue;
+      const o = raw as Record<string, unknown>;
+      const id = clip(o.id, 40);
+      const label = clip(o.label, 20);
+      if (!id || !label) continue;
+      detailMap.set(id, { id, label, hint: clip(o.hint, 100) || undefined });
+    }
+  }
+
   const tags = Array.isArray(b.tags)
-    ? [...new Set(b.tags.filter((t: unknown) => typeof t === "string" && findOption(TAGS, t)))].slice(0, 6)
+    ? [
+        ...new Set(
+          b.tags
+            .filter((t: unknown): t is string => typeof t === "string")
+            .map((t: string) => clip(t, 40))
+            .filter((t: string) => !!t && (!!findAnyTagOption(t) || detailMap.has(t))),
+        ),
+      ].slice(0, 6)
     : [];
+
+  const tagDetails = tags
+    .map((id) => detailMap.get(id))
+    .filter((d): d is TagDetail => !!d);
+
   return {
     place,
-    tags: tags as string[],
+    tags,
+    tagDetails: tagDetails.length ? tagDetails : undefined,
     keyword: clip(b.keyword, 80) || undefined,
     budget: findOption(BUDGETS, b.budget)?.id ?? DEFAULT_BUDGET,
     range: findOption(RANGES, b.range)?.id ?? DEFAULT_RANGE,
@@ -147,13 +175,28 @@ export async function POST(req: Request) {
         if (cfg.kind !== "mock") {
           send({
             type: "status",
-            text: hasAmap ? "正在用高德核验门店并计算精确步行距离…" : "正在匹配门店地图坐标与估算步行距离…",
+            text: hasAmap
+              ? "正在用高德核验门店、计算步行距离并抓取实拍图…"
+              : "正在匹配门店地图坐标并抓取真实菜品参考图…",
           });
           const range = findOption(RANGES, input.range);
-          restaurants = await verifyRestaurants(restaurants, input.place.city, input.place.point, range?.meters);
+          if (hasAmap) {
+            restaurants = await verifyRestaurants(restaurants, input.place.city, input.place.point, range?.meters);
+            restaurants = await attachPhotos(restaurants, input.place.city);
+          } else {
+            const [verifiedList, photoList] = await Promise.all([
+              verifyRestaurants(restaurants, input.place.city, input.place.point, range?.meters),
+              attachPhotos(restaurants, input.place.city),
+            ]);
+            restaurants = verifiedList.map((r, i) => ({
+              ...r,
+              photos: photoList[i]?.photos,
+            }));
+          }
         } else {
-          send({ type: "status", text: "演示模式：生成地图点位与步行路线…" });
+          send({ type: "status", text: "演示模式：生成地图点位与真实门店参考图…" });
           restaurants = attachMockPois(restaurants, input.place.point);
+          restaurants = await attachPhotos(restaurants, input.place.city);
         }
 
         const payload: CachedPayload = {

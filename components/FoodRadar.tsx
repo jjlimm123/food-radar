@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { amapNavUrl } from "@/lib/amapUri";
-import { BUDGETS, DEFAULT_BUDGET, DEFAULT_RANGE, RANGES, TAGS } from "@/lib/options";
+import { BUDGETS, DEFAULT_BUDGET, DEFAULT_RANGE, RANGES, TAGS, type Option } from "@/lib/options";
+import { DEFAULT_KEYWORD_HINTS, matchRegionalProfile } from "@/lib/regional";
 import type { PlaceInfo, RecommendMeta, Restaurant, Source, StreamEvent } from "@/lib/types";
 import FoodMap from "./FoodMap";
 import {
@@ -39,8 +40,14 @@ const LAST_KEY = "food-radar:last:v2";
 const WISHLIST_KEY = "food-radar:wishlist:v1";
 const USER_AI_KEY = "food-radar:user-ai:v1";
 const LAST_TTL = 6 * 3600 * 1000;
-const KEYWORD_HINTS = ["潮汕牛肉火锅", "现炒锅气", "本帮老店", "早点/面馆", "一个人吃", "带爸妈吃"];
 const DEFAULT_USER_AI: UserAiSettings = { provider: "qwen", apiKey: "", model: "" };
+
+type RemoteTags = {
+  key: string;
+  region: string;
+  tags: Option[];
+  keywordHints: string[];
+};
 
 function spotKey(r: Restaurant, city: string): string {
   return `${city}::${r.name}`.toLowerCase();
@@ -64,6 +71,8 @@ export default function FoodRadar() {
   /* ---------------- preferences ---------------- */
   const [keyword, setKeyword] = useState("");
   const [tags, setTags] = useState<string[]>(["must_eat"]);
+  const [remoteTags, setRemoteTags] = useState<RemoteTags | null>(null);
+  const [tagsLoadingKey, setTagsLoadingKey] = useState<string | null>(null);
   const [budget, setBudget] = useState(DEFAULT_BUDGET);
   const [range, setRange] = useState(DEFAULT_RANGE);
 
@@ -253,7 +262,9 @@ export default function FoodRadar() {
       const prefs = JSON.parse(localStorage.getItem(PREFS_KEY) || "null");
       if (prefs) {
         /* eslint-disable react-hooks/set-state-in-effect */
-        if (Array.isArray(prefs.tags)) setTags(prefs.tags.filter((t: string) => TAGS.some((o) => o.id === t)));
+        if (Array.isArray(prefs.tags)) {
+          setTags(prefs.tags.filter((t: unknown): t is string => typeof t === "string" && t.length > 0).slice(0, 6));
+        }
         if (BUDGETS.some((o) => o.id === prefs.budget)) setBudget(prefs.budget);
         if (RANGES.some((o) => o.id === prefs.range)) setRange(prefs.range);
       }
@@ -288,6 +299,65 @@ export default function FoodRadar() {
     locate();
     return () => cancelPendingLocate();
   }, [locate, cancelPendingLocate]);
+
+  /* ---------------- regional tags based on location ---------------- */
+  const placeTagKey = useMemo(() => {
+    if (!place) return "";
+    return [place.city, place.district, place.area].filter(Boolean).join("|").toLowerCase();
+  }, [place]);
+
+  const regionalPreset = useMemo(() => matchRegionalProfile(place), [place]);
+
+  useEffect(() => {
+    if (!place || regionalPreset || !placeTagKey) return;
+    if (remoteTags?.key === placeTagKey) return;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      setTagsLoadingKey(placeTagKey);
+      fetch("/api/local-tags", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          city: place.city,
+          district: place.district,
+          area: place.area,
+          formatted: place.formatted,
+        }),
+        signal: ctrl.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (ctrl.signal.aborted || !data || !Array.isArray(data.tags)) return;
+          setRemoteTags({
+            key: placeTagKey,
+            region: typeof data.region === "string" ? data.region : "",
+            tags: data.tags as Option[],
+            keywordHints: Array.isArray(data.keywordHints) ? data.keywordHints : DEFAULT_KEYWORD_HINTS,
+          });
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!ctrl.signal.aborted) setTagsLoadingKey((cur) => (cur === placeTagKey ? null : cur));
+        });
+    }, 0);
+
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [place, regionalPreset, placeTagKey, remoteTags]);
+
+  const activeRemote = !regionalPreset && remoteTags?.key === placeTagKey ? remoteTags : null;
+  const availableTags: Option[] = regionalPreset?.tags ?? activeRemote?.tags ?? TAGS;
+  const keywordHints: string[] = regionalPreset?.keywordHints ?? activeRemote?.keywordHints ?? DEFAULT_KEYWORD_HINTS;
+  const tagRegion = regionalPreset?.region ?? activeRemote?.region ?? "";
+  const tagsLoading = !regionalPreset && tagsLoadingKey === placeTagKey;
+
+  const activeTags = useMemo(() => {
+    const valid = new Set(availableTags.map((t) => t.id));
+    return tags.filter((id) => valid.has(id));
+  }, [tags, availableTags]);
 
   useEffect(() => {
     try {
@@ -389,6 +459,11 @@ export default function FoodRadar() {
         if (userAi.model.trim()) headers["x-user-ai-model"] = userAi.model.trim();
       }
 
+      const selectedTagDetails = activeTags
+        .map((id) => availableTags.find((t) => t.id === id))
+        .filter((t): t is Option => !!t)
+        .map((t) => ({ id: t.id, label: t.label, hint: t.hint }));
+
       try {
         const res = await fetch("/api/recommend", {
           method: "POST",
@@ -403,7 +478,8 @@ export default function FoodRadar() {
               point: place.point,
             },
             keyword: kw || undefined,
-            tags,
+            tags: activeTags,
+            tagDetails: selectedTagDetails,
             budget,
             range,
             fresh,
@@ -458,7 +534,7 @@ export default function FoodRadar() {
         setPhase("error");
       }
     },
-    [place, keyword, tags, budget, range, userAi],
+    [place, keyword, activeTags, availableTags, budget, range, userAi],
   );
 
   const stop = () => {
@@ -519,18 +595,6 @@ export default function FoodRadar() {
           </div>
         </header>
 
-        <div className="hero">
-          <h1>
-            附近，
-            <br />
-            值得吃的。
-          </h1>
-          <p>
-            AI 实时联网分析 <b>大众点评</b> · <b>高德</b> · <b>美团</b> · <b>小红书</b> · <b>抖音</b> · <b>米其林/黑珍珠</b>
-            ，地图标出步行距离，选店直跳高德导航。
-          </p>
-        </div>
-
         <LocationPanel
           place={place}
           status={locStatus}
@@ -566,7 +630,7 @@ export default function FoodRadar() {
               className="searchbox__input"
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
-              placeholder="如：潮汕牛肉火锅、生煎包、一个人吃、带爸妈…"
+              placeholder={`如：${keywordHints.slice(0, 3).join("、")}…`}
               enterKeyHint="search"
               autoComplete="off"
               maxLength={80}
@@ -584,7 +648,7 @@ export default function FoodRadar() {
             )}
           </form>
           <div className="search-hints" aria-label="快捷搜索词">
-            {KEYWORD_HINTS.map((hint) => (
+            {keywordHints.map((hint) => (
               <button
                 key={hint}
                 type="button"
@@ -602,16 +666,26 @@ export default function FoodRadar() {
             <h2 className="section__title" id="tags-title">
               想吃点什么
             </h2>
-            <span className="section__hint">{tags.length ? `已选 ${tags.length} 项` : "可多选 · 不选即不限"}</span>
+            <span className="section__hint">
+              {tagsLoading
+                ? "正在匹配当地点评热榜…"
+                : tagRegion
+                  ? activeTags.length
+                    ? `${tagRegion}点评热榜 · 已选 ${activeTags.length} 项`
+                    : `${tagRegion}点评热榜 · 可多选`
+                  : activeTags.length
+                    ? `已选 ${activeTags.length} 项`
+                    : "可多选 · 不选即不限"}
+            </span>
           </div>
           <div className="chips">
-            {TAGS.map((t) => (
+            {availableTags.map((t) => (
               <button
                 key={t.id}
                 id={`tag-${t.id}`}
                 type="button"
                 className="chip"
-                aria-pressed={tags.includes(t.id)}
+                aria-pressed={activeTags.includes(t.id)}
                 onClick={() => toggleTag(t.id)}
               >
                 {t.label}

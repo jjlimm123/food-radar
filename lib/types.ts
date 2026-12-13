@@ -30,6 +30,8 @@ export type Restaurant = {
   address: string;
   /** 交叉印证的中国点评平台（大众点评 / 高德地图 / 美团 / 小红书 / 抖音 / 米其林等） */
   platforms?: string[];
+  /** 真实门店/菜品参考照片（1–3 张） */
+  photos?: string[];
   /** 服务端用高德 POI 检索 + 步行路径规划核验后补充的数据 */
   poi?: VerifiedPoi;
 };
@@ -53,9 +55,17 @@ export type VerifiedPoi = {
   rating?: string;
   /** 高德人均 */
   cost?: string;
+  /** 高德 POI 官方实拍图 */
+  photos?: string[];
 };
 
 export type Source = { title: string; url: string };
+
+export type TagDetail = {
+  id: string;
+  label: string;
+  hint?: string;
+};
 
 export type RecommendRequest = {
   place: {
@@ -67,6 +77,8 @@ export type RecommendRequest = {
     point?: GeoPoint;
   };
   tags: string[];
+  /** 动态地域标签详情（来自地区热榜或 AI 生成） */
+  tagDetails?: TagDetail[];
   /** 用户自定义搜索关键字（菜品、菜系、场景、忌口等），帮助 AI 精准聚焦检索与点评分析 */
   keyword?: string;
   budget: string;

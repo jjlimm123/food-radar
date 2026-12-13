@@ -386,6 +386,14 @@ async function verifyOne(r: Restaurant, city: string, origin?: GeoPoint, radius 
     }
   }
 
+  const photos = Array.isArray(p.photos)
+    ? (p.photos as AnyObj[])
+        .map((ph) => s(ph?.url))
+        .filter((u) => /^https?:\/\//.test(u))
+        .map((u) => (u.startsWith("http://") ? `https://${u.slice(7)}` : u))
+        .slice(0, 3)
+    : [];
+
   return {
     id: s(p.id),
     name: s(p.name),
@@ -398,6 +406,7 @@ async function verifyOne(r: Restaurant, city: string, origin?: GeoPoint, radius 
     walkingSource,
     rating: rating || undefined,
     cost: cost || undefined,
+    photos: photos.length ? photos : undefined,
   };
 }
 

@@ -1,9 +1,11 @@
 "use client";
+/* eslint-disable @next/next/no-img-element */
 
+import { useEffect, useState } from "react";
 import { amapNavUrl } from "@/lib/amapUri";
 import { formatDistance } from "@/lib/coords";
 import type { GeoPoint, Restaurant } from "@/lib/types";
-import { IconBookmark, IconCheck, IconCopy, IconNavigate, IconPin, IconShare, IconWalk } from "./Icons";
+import { IconBookmark, IconCheck, IconClose, IconCopy, IconNavigate, IconPin, IconShare, IconWalk } from "./Icons";
 
 type Props = {
   r: Restaurant;
@@ -30,6 +32,9 @@ export default function RestaurantCard({
   onShare,
   onCopy,
 }: Props) {
+  const [failedUrls, setFailedUrls] = useState<string[]>([]);
+  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+
   const idx = String(index + 1).padStart(2, "0");
   const href = amapNavUrl(r, city, origin);
   const address = r.address || r.poi?.address || "";
@@ -44,6 +49,28 @@ export default function RestaurantCard({
           .replace(/[·・\s]*约\s*\d+(\.\d+)?\s*(公里|km|米|m).*$/i, "")
           .trim()
       : r.distance_or_area;
+
+  const rawPhotos = r.photos ?? r.poi?.photos ?? [];
+  const photos = rawPhotos.filter((u) => !failedUrls.includes(u)).slice(0, 3);
+  const activeLightboxIdx = lightboxIdx != null && lightboxIdx < photos.length ? lightboxIdx : null;
+
+  useEffect(() => {
+    if (activeLightboxIdx == null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxIdx(null);
+      else if (e.key === "ArrowRight" && photos.length > 1) {
+        setLightboxIdx((cur) => (cur == null ? 0 : (cur + 1) % photos.length));
+      } else if (e.key === "ArrowLeft" && photos.length > 1) {
+        setLightboxIdx((cur) => (cur == null ? 0 : (cur - 1 + photos.length) % photos.length));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activeLightboxIdx, photos.length]);
+
+  const markFailed = (url: string) => {
+    setFailedUrls((prev) => (prev.includes(url) ? prev : [...prev, url]));
+  };
 
   return (
     <li
@@ -84,6 +111,35 @@ export default function RestaurantCard({
         <div className="platforms" aria-label="交叉印证平台">
           {r.platforms.map((p) => (
             <span key={p}>{p}</span>
+          ))}
+        </div>
+      )}
+
+      {photos.length > 0 && (
+        <div
+          className={`card__photos card__photos--${photos.length}`}
+          aria-label={`${r.name} 真实参考照片`}
+        >
+          {photos.map((url, pi) => (
+            <button
+              key={url}
+              type="button"
+              className="card__photo"
+              aria-label={`查看大图：${r.name} 实拍 ${pi + 1}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setLightboxIdx(pi);
+              }}
+            >
+              <img
+                src={url}
+                alt={`${r.name} 实拍参考 ${pi + 1}`}
+                loading="lazy"
+                decoding="async"
+                referrerPolicy="no-referrer"
+                onError={() => markFailed(url)}
+              />
+            </button>
           ))}
         </div>
       )}
@@ -175,10 +231,63 @@ export default function RestaurantCard({
               onShare();
             }}
           >
-            <IconShare size={16} />
+            <IconShare size={15} />
           </button>
         )}
       </div>
+
+      {activeLightboxIdx != null && (
+        <div
+          className="lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${r.name} 实拍大图`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setLightboxIdx(null);
+          }}
+        >
+          <div className="lightbox__bar" onClick={(e) => e.stopPropagation()}>
+            <span className="lightbox__title">
+              {r.name}
+              <em>
+                {activeLightboxIdx + 1} / {photos.length}
+              </em>
+            </span>
+            <button
+              type="button"
+              className="lightbox__close"
+              aria-label="关闭大图"
+              onClick={() => setLightboxIdx(null)}
+            >
+              <IconClose size={18} />
+            </button>
+          </div>
+          <div className="lightbox__stage" onClick={(e) => e.stopPropagation()}>
+            <img
+              src={photos[activeLightboxIdx]}
+              alt={`${r.name} 实拍大图 ${activeLightboxIdx + 1}`}
+              referrerPolicy="no-referrer"
+            />
+          </div>
+          {photos.length > 1 && (
+            <div className="lightbox__thumbs" onClick={(e) => e.stopPropagation()}>
+              {photos.map((u, ti) => (
+                <button
+                  key={u}
+                  type="button"
+                  className={`lightbox__thumb ${ti === activeLightboxIdx ? "is-active" : ""}`}
+                  aria-label={`切换到第 ${ti + 1} 张`}
+                  onClick={() => setLightboxIdx(ti)}
+                >
+                  <img src={u} alt="" referrerPolicy="no-referrer" />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </li>
   );
 }
+
