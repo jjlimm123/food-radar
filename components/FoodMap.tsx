@@ -56,6 +56,8 @@ export default function FoodMap({ restaurants, origin, accuracy, city, selected,
       [-0.0038, -0.0016],
       [0.0012, -0.0044],
       [-0.0042, 0.0032],
+      [0.0046, -0.0004],
+      [-0.0006, 0.0048],
     ];
     const list: PinPoint[] = restaurants.map((r, i) => {
       if (r.poi?.point) return { index: i, point: r.poi.point, isApprox: false };

@@ -71,7 +71,7 @@ function normalizePrice(v: unknown): string {
   return s.replace(/^(人均)?\s*[￥]/, "¥");
 }
 
-/** 校验并规范化为 Restaurant[]，去重、截断到 8 家 */
+/** 校验并规范化为 Restaurant[]，去重、截断到 10 家 */
 export function normalizeRestaurants(raw: unknown[]): Restaurant[] {
   const seen = new Set<string>();
   const out: Restaurant[] = [];
@@ -93,7 +93,7 @@ export function normalizeRestaurants(raw: unknown[]): Restaurant[] {
       address: str(o.address ?? o["地址"], 120),
       platforms: list(o.platforms ?? o["平台"]),
     });
-    if (out.length >= 8) break;
+    if (out.length >= 10) break;
   }
   return out;
 }

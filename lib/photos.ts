@@ -230,6 +230,6 @@ export async function attachPhotos(restaurants: Restaurant[], city: string): Pro
       }
     }
   };
-  await Promise.all([worker(), worker(), worker(), worker()]);
+  await Promise.all([worker(), worker(), worker(), worker(), worker()]);
   return out;
 }

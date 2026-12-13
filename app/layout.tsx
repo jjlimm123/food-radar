@@ -15,7 +15,7 @@ const serif = Noto_Serif_SC({
 export const metadata: Metadata = {
   title: "觅食雷达 · AI 附近高分美食推荐",
   description:
-    "打开即定位，AI 实时联网交叉比对大众点评必吃榜、高德高分与小红书本地口碑，为你挑出附近最值得去的 5–8 家店，一键高德导航。",
+    "打开即定位，AI 实时联网交叉比对大众点评必吃榜、高德高分与小红书本地口碑，为你挑出附近最值得去的 10 家高分好店，一键高德导航。",
   applicationName: "觅食雷达",
   appleWebApp: { capable: true, title: "觅食雷达", statusBarStyle: "default" },
   formatDetection: { telephone: false },

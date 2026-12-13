@@ -477,7 +477,7 @@ export async function verifyRestaurants(
       } catch {}
     }
   };
-  await Promise.all([worker(), worker(), worker()]);
+  await Promise.all([worker(), worker(), worker(), worker(), worker()]);
 
   // 非高德来源时，若多家店落到同一粗略坐标，丢弃重复点位避免地图大头针全部重叠
   if (!useAmap) {
@@ -507,6 +507,8 @@ export function attachMockPois(list: Restaurant[], center?: GeoPoint): Restauran
     [-0.0046, -0.0019, "4.7"],
     [0.0012, -0.0055, "4.6"],
     [-0.0054, 0.0042, "4.5"],
+    [0.0052, -0.0006, "4.7"],
+    [-0.0007, 0.0054, "4.6"],
   ];
   return list.map((r, i) => {
     const [dLat, dLng, rating] = offsets[i % offsets.length];
