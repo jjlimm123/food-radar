@@ -2,6 +2,7 @@
 /* eslint-disable @next/next/no-img-element */
 
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { amapNavUrl } from "@/lib/amapUri";
 import { formatDistance } from "@/lib/coords";
 import type { GeoPoint, Restaurant } from "@/lib/types";
@@ -236,57 +237,60 @@ export default function RestaurantCard({
         )}
       </div>
 
-      {activeLightboxIdx != null && (
-        <div
-          className="lightbox"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`${r.name} 实拍大图`}
-          onClick={(e) => {
-            e.stopPropagation();
-            setLightboxIdx(null);
-          }}
-        >
-          <div className="lightbox__bar" onClick={(e) => e.stopPropagation()}>
-            <span className="lightbox__title">
-              {r.name}
-              <em>
-                {activeLightboxIdx + 1} / {photos.length}
-              </em>
-            </span>
-            <button
-              type="button"
-              className="lightbox__close"
-              aria-label="关闭大图"
-              onClick={() => setLightboxIdx(null)}
-            >
-              <IconClose size={18} />
-            </button>
-          </div>
-          <div className="lightbox__stage" onClick={(e) => e.stopPropagation()}>
-            <img
-              src={photos[activeLightboxIdx]}
-              alt={`${r.name} 实拍大图 ${activeLightboxIdx + 1}`}
-              referrerPolicy="no-referrer"
-            />
-          </div>
-          {photos.length > 1 && (
-            <div className="lightbox__thumbs" onClick={(e) => e.stopPropagation()}>
-              {photos.map((u, ti) => (
-                <button
-                  key={u}
-                  type="button"
-                  className={`lightbox__thumb ${ti === activeLightboxIdx ? "is-active" : ""}`}
-                  aria-label={`切换到第 ${ti + 1} 张`}
-                  onClick={() => setLightboxIdx(ti)}
-                >
-                  <img src={u} alt="" referrerPolicy="no-referrer" />
-                </button>
-              ))}
+      {activeLightboxIdx != null &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${r.name} 实拍大图`}
+            onClick={(e) => {
+              e.stopPropagation();
+              setLightboxIdx(null);
+            }}
+          >
+            <div className="lightbox__bar" onClick={(e) => e.stopPropagation()}>
+              <span className="lightbox__title">
+                {r.name}
+                <em>
+                  {activeLightboxIdx + 1} / {photos.length}
+                </em>
+              </span>
+              <button
+                type="button"
+                className="lightbox__close"
+                aria-label="关闭大图"
+                onClick={() => setLightboxIdx(null)}
+              >
+                <IconClose size={18} />
+              </button>
             </div>
-          )}
-        </div>
-      )}
+            <div className="lightbox__stage" onClick={(e) => e.stopPropagation()}>
+              <img
+                src={photos[activeLightboxIdx]}
+                alt={`${r.name} 实拍大图 ${activeLightboxIdx + 1}`}
+                referrerPolicy="no-referrer"
+              />
+            </div>
+            {photos.length > 1 && (
+              <div className="lightbox__thumbs" onClick={(e) => e.stopPropagation()}>
+                {photos.map((u, ti) => (
+                  <button
+                    key={u}
+                    type="button"
+                    className={`lightbox__thumb ${ti === activeLightboxIdx ? "is-active" : ""}`}
+                    aria-label={`切换到第 ${ti + 1} 张`}
+                    onClick={() => setLightboxIdx(ti)}
+                  >
+                    <img src={u} alt="" referrerPolicy="no-referrer" />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>,
+          document.body,
+        )}
     </li>
   );
 }
